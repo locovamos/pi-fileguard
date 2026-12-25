@@ -373,7 +373,7 @@ Layout: `index.ts` connects Pi to `src/guard.ts`, which decides; `src/refs.ts` f
 "pi": {
   "extensions": ["./index.ts"],
   "image": "https://raw.githubusercontent.com/locovamos/pi-fileguard/refs/heads/main/docs/cover.png",
-  "video": "https://raw.githubusercontent.com/locovamos/pi-fileguard/refs/heads/main/docs/demo.mp4"
+  "video": "https://github.com/locovamos/pi-fileguard/raw/refs/heads/main/docs/demo.mp4"
 }
 ```
 
