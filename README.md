@@ -349,36 +349,6 @@ FileGuard reads code as text, without running it. That covers the usual ways of 
 
 FileGuard is a check on what Pi intends to do, not a sandbox. It does not stop a program from opening other files once it runs, and it does not constrain people or other programs. Treat it as a second pair of eyes, not as access control.
 
-## Development
-
-In a checkout of the source; the tests are not part of the npm package.
-
-```sh
-npm test          # unit tests (Node 22.18 or newer; no install needed)
-npm run test:e2e  # the scenarios below, inside a real Pi process
-```
-
-The end-to-end run starts Pi in RPC mode with a scripted model (`e2e/scripted-model.ts`), in temporary project and settings folders, so it needs no model account and never touches `~/.pi`. It looks for an installed `@earendil-works/pi-coding-agent`; point it at Pi's `cli.js` with `PI_CLI` if Pi is installed some other way:
-
-```sh
-PI_CLI="$(npm root -g)/@earendil-works/pi-coding-agent/dist/bundle/cli.js" npm run test:e2e
-```
-
-Layout: `index.ts` connects Pi to `src/guard.ts`, which decides; `src/refs.ts` finds file references in code; `src/names.ts` follows the names a program builds at run time; `src/shell.ts` splits commands into the parts that contain code; `src/paths.ts` matches paths and globs; `src/config.ts` loads and merges the settings; `src/command.ts` is `/fileguard`.
-
-**The pictures** in `docs/` come from Pi itself: a script drives a real Pi through the steps of the README and records what it writes to the terminal, and the pictures are drawn from that record. `package.json` points the Pi package gallery at them, on GitHub:
-
-```json
-"repository": { "type": "git", "url": "git+https://github.com/locovamos/pi-fileguard.git" },
-"pi": {
-  "extensions": ["./index.ts"],
-  "image": "https://raw.githubusercontent.com/locovamos/pi-fileguard/refs/heads/main/docs/cover.png",
-  "video": "https://github.com/locovamos/pi-fileguard/raw/refs/heads/main/docs/demo.mp4"
-}
-```
-
-The gallery lists every npm package that has the keyword `pi-package`; `image` and `video` are the picture and the preview it shows. The pictures are not part of the npm package, so they load from GitHub: after changing one, push it before publishing.
-
 ## License
 
 MIT. The full text is in the `LICENSE` file.
