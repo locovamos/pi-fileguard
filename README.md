@@ -1,14 +1,19 @@
 # FileGuard for Pi
 
-A [Pi](https://pi.dev) extension that asks for your permission before Pi reads the files you chose, and blocks the ones you marked as never to be read.
+A [Pi](https://pi.dev) extension that asks for your permission before Pi reads the files you chose, or overwrites one that is there, and blocks the ones you marked as off limits.
 
 Files are chosen by type (`.env`, `csv`, `xlsx`, `docx`, …), by folder (`private/`) or by name (`**/*secret*`).
 
-Pi can reach a file in more ways than the `read` tool: it can write a Python script that opens it, run that script, or name the file in a shell command. FileGuard stops Pi at that moment, tells you which file is about to be read and where, and waits for your answer:
+Pi can reach a file in more ways than the `read` tool: it can write a Python script that opens it, run that script, name the file in a shell command, or replace the file with its `write` and `edit` tools. FileGuard stops Pi at that moment, tells you which file is about to be read or replaced and where, and waits for your answer:
 
 ```text
 Pi wants to write analyze.py. The code reads:
   * sales.csv  (csv)  - line 2
+```
+
+```text
+Pi wants to overwrite this protected file:
+  * sales.csv  (csv)  - write
 ```
 
 You choose **Allow once**, **Allow for this session** or **Block**.
@@ -18,7 +23,7 @@ Protected by default: `csv tsv xlsx xlsm xls docx doc`. For everything else:
 ```text
 /fileguard add pdf parquet          ask before reading .pdf and .parquet files
 /fileguard add private/             ask before reading anything in the folder private
-/fileguard deny private/ *.pem      never read them: block without asking
+/fileguard deny private/ *.pem      never read or overwrite them: block without asking
 ```
 
 ## How to use
@@ -27,7 +32,7 @@ Protected by default: `csv tsv xlsx xlsm xls docx doc`. For everything else:
 
 1. **Install** it once (see below), then type `/fileguard` in Pi.
 2. **Choose the files.** *Protect files…* takes file types (`pdf`, `env`), folders (`private/`) and name patterns. *Pick a file or folder in this project…* lists the files of the project, `.env` included, so there is no name to type. Then say what FileGuard should do: *Ask me first*, *Only notify me*, or *Always block*.
-3. **Work as usual.** When Pi is about to read one of those files — with `read`, in code it writes, or in a shell command — a prompt names the file and where. Answer **Allow once**, **Allow for this session** or **Block**.
+3. **Work as usual.** When Pi is about to read one of those files — with `read`, in code it writes, or in a shell command — or about to overwrite one that is there, a prompt names the file and where. Answer **Allow once**, **Allow for this session** or **Block**.
 
 ![The question Pi asks before a command reads .env](docs/prompt.png)
 
@@ -77,19 +82,24 @@ Restart Pi or run `/reload`, then check `/fileguard status`.
 
 | Pi is about to…                                            | FileGuard looks at                                        |
 | ---------------------------------------------------------- | ---------------------------------------------------------- |
-| `write` or `edit` a code file                              | the code it writes, line by line                           |
-| run `bash` or `powershell`                                 | inline code, heredocs, encoded commands and the scripts the command runs |
+| `write` or `edit` a protected file that is there           | the file itself, before anything is replaced               |
+| `write` or `edit` a code file                              | the code it writes, line by line: what it reads and what it overwrites |
+| run `bash` or `powershell`                                 | the protected files the command names, and its inline code, heredocs, encoded commands and the scripts it runs |
 | `read` a protected file                                    | the file name                                              |
 | `grep` a protected file or a glob that selects such files  | the path and the glob                                      |
 | `grep` a folder, or the whole project                       | the protected text files the folder holds                   |
 
-A file is protected when a rule covers it: its file type is listed, or it lies in a listed folder or matches a listed name pattern. The rules are described under [What you can protect](#what-you-can-protect).
+A file is protected when a rule covers it: its file type is listed, or it lies in a listed folder or matches a listed name pattern. The rules are described under [What you can protect](#what-you-can-protect), and what happens to a protected file Pi wants to overwrite under [Overwriting a protected file](#overwriting-a-protected-file).
 
 When a command runs a script (`python analyze.py`, `node build.js`), the script is read from disk and scanned as well, following local imports one level deep by default. So a script is checked twice: when Pi writes it, and again when Pi runs it. Choose **Allow for this session** at the first prompt if you do not want the second one.
 
 A search of a whole folder reads every text file in it, protected or not. FileGuard looks through the folder first and asks about the protected text files it finds, so `grep` for a word across the project asks when the project contains a `.csv`. The same search with `glob: "*.py"` does not ask. After a block, Pi is told that it can narrow the search that way.
 
-A file counts as read when the code opens it, passes its name to a loader (`read_csv`, `read_excel`, `Document(...)`), or names it in a command. Code that clearly writes or only mentions a file does not count: `to_csv("out.csv")`, `open(path, "w")`, `print(...)`, `os.path.exists(...)`, `> report.csv`, `export-csv`, a key named `output:`.
+A file counts as read when the code opens it, passes its name to a loader (`read_csv`, `read_excel`, `Document(...)`), or names it in a command.
+
+A file counts as **overwritten** when the code or the command replaces its content: `to_csv("out.csv")`, `to_excel(...)`, `open(path, "w")`, a redirect (`> report.csv`, `>>`), `tee`, PowerShell's `Set-Content`, `Out-File` and `Export-Csv`, and a flag or key that names an output (`--output out.csv`, `output: out.csv`). Overwriting is treated like reading: the same rules decide whether to ask, to notify or to block.
+
+What is only a mention counts as neither: `print("saved out.csv")`, `os.path.exists("out.csv")`, `echo "done: out.csv"`.
 
 Code can also read files whose names it only builds while it runs. FileGuard follows what it can: a variable that holds a written-out name (`folder = "private"`, then `open(folder + "/" + name)`), and a call that lists a folder (`os.listdir("private")`), which counts as reading the files in it. For the rest, such as `os.environ["INPUT"]` or pieces the code does not show, no file can be named, so it tells you where the read is and lets the call go ahead. See [Names built at run time](#names-built-at-run-time).
 
@@ -99,7 +109,7 @@ Code files include Python, R, Julia, Ruby, Perl, PHP, Lua, shell, PowerShell, ba
 
 Every entry of a rule is a **file type** or a **path**, and it sits in one of three lists:
 
-| List           | When Pi wants to read the file                                   | Command                 | Setting  |
+| List           | When Pi wants to read the file, or overwrite one that is there | Command                 | Setting  |
 | -------------- | ---------------------------------------------------------------- | ----------------------- | -------- |
 | Ask            | A prompt appears, and Pi waits for your answer.                  | `/fileguard add …`     | `ask`    |
 | Notify         | A notification appears, and the call goes ahead.                 | `/fileguard notify …`  | `notify` |
@@ -129,7 +139,7 @@ An entry with no slash, no wildcard and no `~` is a file type; anything else is 
 ```
 
 - **The strictest rule counts.** If `csv` asks and `private/` only notifies, a `.csv` file inside `private/` asks. A file on the always-block list is blocked even where another rule would only ask.
-- **Always block cannot be overridden** from inside a session: not by an **Allow for this session** given earlier, not by a never-ask path, and not by `direct off` or `shell off`, which only end the asking. A run without a window blocks these files whatever `noUi` says. `/fileguard off` and `PI_FILEGUARD=off` pause the whole guard, this list included. To let a file through, change the rule: `/fileguard remove private/`.
+- **Always block cannot be overridden** from inside a session: not by an **Allow for this session** given earlier, not by a never-ask path, and not by `direct off`, `overwrite off` or `shell off`, which only end the asking. A run without a window blocks these files whatever `noUi` says. `/fileguard off` and `PI_FILEGUARD=off` pause the whole guard, this list included. To let a file through, change the rule: `/fileguard remove private/`.
 - **A folder rule protects files of every type in it.** While any folder or name rule exists, FileGuard also notices names of unprotected types in code and commands (`private/notes.txt`), not only protected file types.
 - **Importing is reading.** While `imports` is 1 or more, a script with `from private.helper import load` counts as reading `private/helper.py`.
 
@@ -167,17 +177,45 @@ A name that a function receives as a parameter is not reported, because it is wr
 
 Names are followed in Python, JavaScript and TypeScript, in shell and PowerShell, and with less precision in R, Ruby, Julia, Perl, Lua and the C family.
 
+## Overwriting a protected file
+
+Reading a file is not the only way to lose what is in it. When Pi is about to replace a protected file that exists, by any of the ways it has, FileGuard asks first:
+
+```text
+Pi wants to overwrite this protected file:
+  * sales.csv  (csv)  - write
+```
+
+```text
+Pi wants to run a command that uses protected file(s):
+  Command: python analyze.py
+  * sales.csv  (csv)  - analyze.py:4, overwritten
+```
+
+- **With `write` and `edit`:** the file itself is judged first, before any code it may contain. With `edit`, the prompt says `Pi wants to edit this protected file`.
+- **In a command:** a redirect (`> sales.csv`, `>> sales.csv`), `tee`, PowerShell's `Set-Content`, `Out-File` and `Export-Csv`, and a flag that names an output (`--output sales.csv`).
+- **In code Pi writes or runs:** `df.to_csv("sales.csv")`, `open("sales.csv", "w")`, `fs.writeFileSync("sales.csv", data)`, a redirect in a shell script. The line is marked `overwritten`.
+
+The three lists apply as they do for reading. A file that asks, asks. A file that only notifies gets a note: `FileGuard: Pi wants to overwrite this protected file: sales.csv`. A file on the always-block list is not replaced at all, and Pi is told that it `must never be read or changed`.
+
+- **A new file is not asked about.** Nothing in a file that does not exist yet can be lost, so `write` to a new `clean.csv`, or code that saves to it, passes without a prompt. A protected name in a *read* is still reported when the file is not there.
+- **An answer counts for what the prompt was about.** *Allow for this session* given for a read does not allow the file to be overwritten later, and an answer about overwriting does not allow it to be read. In the same way, a never-ask path covers reading: overwriting still asks.
+- **To turn it off:** `/fileguard overwrite off`, or *Overwriting protected files* on the menu's *Change how FileGuard behaves…* page. Pi then replaces protected files without a prompt. Files on the always-block list are still protected from that.
+- **With `"shell": "code"`**, a plain command such as `echo x > sales.csv` is not asked about, like a plain `cat sales.csv`. Code that saves to the file still is, and always block still holds.
+
 ## Answering a prompt
 
 - **Allow once** runs this one call. The same file asks again next time.
-- **Allow for this session** stops asking for that file until the session ends. The approval is stored in the session, so it survives `/reload` and resuming the session later.
-- **Block**, or Escape, cancels the call. The file is not read, and Pi is told what happened:
+- **Allow for this session** stops asking for that file until the session ends. The approval is stored in the session, so it survives `/reload` and resuming the session later. It counts for what the prompt was about: allowing a read does not allow the file to be overwritten, and the other way round.
+- **Block**, or Escape, cancels the call. The file is not read, or not replaced, and Pi is told what happened:
 
 ```text
 FileGuard: the user did not allow this call. It would read protected file(s): sales.csv.
 Do not try to reach these files another way (renaming, copying, linking, another tool or a
 shell command). Ask the user how to proceed; they can allow a path with /fileguard allow <path>.
 ```
+
+For an overwrite, the same message says `It would change protected file(s): sales.csv.` and `Do not try to reach or change these files another way`.
 
 When the terminal bell is on, Pi rings it as the prompt appears. `/fileguard desktop on` additionally sends a system notification (Windows toast, macOS notification, `notify-send` on Linux).
 
@@ -196,6 +234,7 @@ When the terminal bell is on, Pi rings it as the prompt appears. `/fileguard des
 | `/fileguard on` / `off`       | turn the guard on or off                                     |
 | `/fileguard forget`           | forget this session's approvals                              |
 | `/fileguard direct on\|off`   | ask before the `read` and `grep` tools open a protected file |
+| `/fileguard overwrite on\|off` | ask before Pi overwrites a protected file that is there   |
 | `/fileguard shell off\|code\|all` | how much of a shell command to inspect                   |
 | `/fileguard bell on\|off`     | ring the terminal bell when a prompt appears                 |
 | `/fileguard desktop on\|off`  | also send a desktop notification                             |
@@ -282,8 +321,9 @@ Usually you change settings with `/fileguard`. The same settings live in two JSO
 | `ask`            | `["csv","tsv","xlsx","xlsm","xls","docx","doc"]` | File types or paths that need permission before they are read.    |
 | `notify`         | `[]`                                      | File types or paths that are only reported with a notification.        |
 | `deny`           | `[]`                                      | File types or paths that are never read: the call is blocked without asking. |
-| `allow`          | `[]`                                      | Paths that never prompt.                                                |
+| `allow`          | `[]`                                      | Paths that never prompt when they are read. Writing over them still asks. |
 | `directReads`    | `true`                                    | Also ask before `read` and `grep` open a protected file.               |
+| `overwrites`     | `true`                                    | Also ask before a protected file that is there is replaced: by `write` and `edit`, by a command, or by code Pi runs. |
 | `shell`          | `"all"`                                   | `"off"`: skip shell commands. `"code"`: inline code, heredocs, encoded commands and scripts that a command runs. `"all"`: also every protected file the command names, so `cat sales.csv` or `Get-Content sales.csv` asks too. |
 | `followImports`  | `1`                                       | Levels of local imports to scan when a command runs a script. `0` turns it off. |
 | `codeExtensions` | Python, shell, JavaScript, SQL, config, …  | File types whose content is scanned when Pi writes or edits them.      |
@@ -311,7 +351,7 @@ Usually you change settings with `/fileguard`. The same settings live in two JSO
 
 A list you leave out keeps its default.
 
-**`allow` patterns** are globs, relative to the working directory or absolute, with `~` for your home folder: `data/public/**`, `*.csv`, `reports/2026-*.xlsx`. They are matched against the real path of a file, so a symbolic link does not get around them, and letter case does not matter on Windows and macOS.
+**`allow` patterns** are globs, relative to the working directory or absolute, with `~` for your home folder: `data/public/**`, `*.csv`, `reports/2026-*.xlsx`. They are matched against the real path of a file, so a symbolic link does not get around them, and letter case does not matter on Windows and macOS. A path on the list is not asked about when it is read; writing over it still asks.
 
 **Path rules** (`private/`, `data/*.csv`, `**/*secret*`, `~/Private/`) may stand in `ask`, `notify` and `deny` as well. They follow the same grammar as on the command line and are matched against the real path of a file in the same way as `allow` patterns. An entry without a slash, a wildcard or a `~` is a file type.
 
@@ -342,7 +382,8 @@ FileGuard reads code as text, without running it. That covers the usual ways of 
 - Like a protected file type, a name rule also matches names in code that do not exist on disk (yet): with `**/*secret*`, code that mentions `client_secrets.json` is stopped.
 - For a search of a folder, each file type is judged by its first three files. If they are binary, as `.xlsx` and `.docx` files are, the rest of that type is left out, so a text file with such an extension is not reported. Files that git ignores are counted, which can only make the guard ask more often. A folder with more than 50,000 entries is not checked to the end; searching it asks about the folder itself.
 - With `"shell": "all"`, any command that names a protected file asks, including `cp sales.csv backup.csv` and `rm`, which do not read it. The always-block list works the same way: `cp private/a.txt private/b.txt` is blocked. Set `"shell": "code"` if that is too much.
-- Writing is not reading. The `write` and `edit` tools may overwrite a protected file without a prompt; FileGuard only checks the code they write.
+- A command that deletes a protected file or moves another one over it (`rm sales.csv`, `mv old.csv sales.csv`, `sed -i s/a/b/ sales.csv`) asks because it names the file, with `"shell": "all"`. The prompt does not say that the file goes away: it is the command line in the prompt that shows it.
+- An overwrite is recognised where it is written plainly: a save call the scanner knows (`to_csv`, `to_excel`, `write_text`, `savefig`, `writeFileSync`, …), `open(..., "w")`, a redirect, a write command, an output flag or key. A call it does not know is taken for a read, so the call still asks. A name kept in a variable that the code does not show is not followed to a save.
 - A web address that ends in a protected extension (`https://example.org/data.csv`) is reported like a file.
 - `find` and `ls` are not stopped: they list names without reading the files.
 - Tools that other extensions or MCP servers add are not inspected, only Pi's own `write`, `edit`, `read`, `grep`, `bash` and `powershell`.

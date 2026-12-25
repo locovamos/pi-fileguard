@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { symlinkSync } from "node:fs";
+import { mkdirSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -121,6 +121,210 @@ test("editing code asks about the new lines", async (t) => {
 	// A file that cannot be read still reports the edit that introduces the name.
 	const missing = await inspect("edit", { path: "new.py", edits: [{ oldText: "a", newText: 'b = open("sales.csv")' }] });
 	assert.match(missing.prompts[0] ?? "", /sales\.csv  \(csv\)  - edit 1/);
+});
+
+test("writing over a protected file that is there asks first, with write and with edit", async (t) => {
+	const { inspect } = setup(t);
+	const write = await inspect("write", { path: "sales.csv", content: "a,b\n1,2\n" });
+	assert.equal(write.decision.action, "block");
+	assert.deepEqual(write.prompts, ["Pi wants to overwrite this protected file:\n  * sales.csv  (csv)  - write"]);
+	assert.match(write.decision.reason ?? "", /the user did not allow this call\. It would change protected file\(s\): sales\.csv\. /);
+	assert.match(write.decision.reason ?? "", /Do not try to reach or change these files another way/);
+
+	const edit = await inspect("edit", { path: "sales.csv", oldText: "1,2", newText: "1,3" });
+	assert.equal(edit.decision.action, "block");
+	assert.deepEqual(edit.prompts, ["Pi wants to edit this protected file:\n  * sales.csv  (csv)  - edit"]);
+
+	// A protected code file that is rewritten is asked about first, then what its code reads.
+	const code = setup(t, { ask: ["py", "csv"] });
+	const both = await code.inspect("write", { path: "loader.py", content: CODE });
+	assert.deepEqual(both.prompts, ["Pi wants to overwrite this protected file. The code reads:\n  * loader.py  (py)  - write\n  * sales.csv  (csv)  - line 3"]);
+});
+
+test("a file that is protected by a rule is not overwritten either", async (t) => {
+	const { inspect } = setup(t, { ask: ["./notes.txt"] });
+	const write = await inspect("write", { path: "notes.txt", content: "changed" });
+	assert.equal(write.decision.action, "block");
+	assert.deepEqual(write.prompts, ["Pi wants to overwrite this protected file:\n  * notes.txt  (./notes.txt)  - write"]);
+	// The other file of the same type, which no rule covers, is left alone.
+	assert.equal((await inspect("write", { path: "other.txt", content: "x" })).prompts.length, 0);
+});
+
+test("a file that is not there yet is new, so writing it is not asked about", async (t) => {
+	const { dir, inspect } = setup(t);
+	mkdirSync(join(dir, "report.csv"));
+	const fresh = await inspect("write", { path: "clean.csv", content: "a\n1\n" });
+	assert.equal(fresh.decision.action, "allow");
+	assert.equal(fresh.prompts.length, 0);
+	// A folder with the name of a protected file is not a file that can be overwritten.
+	for (const [tool, input] of [
+		["write", { path: "report.csv", content: "x" }],
+		["bash", { command: "echo x > report.csv" }],
+	] as Array<[string, ToolInput]>) {
+		const { decision, prompts } = await inspect(tool, input);
+		assert.equal(decision.action, "allow", tool);
+		assert.equal(prompts.length, 0, tool);
+	}
+	// Naming the new file in a command still counts, as a file that is not there.
+	assert.match((await inspect("bash", { command: "cat clean.csv" })).prompts[0] ?? "", /clean\.csv  \(csv, not found\)/);
+});
+
+test("a file set to always block is not overwritten, without asking", async (t) => {
+	const { inspect } = setup(t, { deny: ["env"] }, { ...PROJECT, ".env": "TOKEN=1\n" });
+	for (const [tool, input, shown] of [
+		["write", { path: ".env", content: "TOKEN=2\n" }, "write"],
+		["bash", { command: "echo TOKEN=2 > .env" }, "bash"],
+	] as Array<[string, ToolInput, string]>) {
+		const run = await inspect(tool, input, ALLOW_ONCE);
+		assert.equal(run.decision.action, "block", tool);
+		assert.equal(run.prompts.length, 0, tool);
+		assert.deepEqual(run.notes, [`FileGuard blocked this ${shown} call: it would change .env.`]);
+		assert.match(run.decision.reason ?? "", /\.env must never be read or changed\. Do not try to reach or change these files another way/);
+	}
+	// Files that are read and files that are overwritten in one call are told apart.
+	const split = setup(t, { deny: ["env", "csv"] }, { ...PROJECT, ".env": "TOKEN=1\n" });
+	const mixed = await split.inspect("bash", { command: "cat .env > sales.csv" });
+	assert.deepEqual(mixed.notes, ["FileGuard blocked this bash call: it would read .env and change sales.csv."]);
+});
+
+test("a file to only notify about is reported when it is overwritten", async (t) => {
+	const { inspect } = setup(t, { ask: [], notify: ["csv"] });
+	const write = await inspect("write", { path: "sales.csv", content: "x" });
+	assert.equal(write.decision.action, "allow");
+	assert.deepEqual(write.notes, ["FileGuard: Pi wants to overwrite this protected file: sales.csv"]);
+});
+
+test("a command that overwrites a protected file asks", async (t) => {
+	const { inspect } = setup(t);
+	const redirect = await inspect("bash", { command: "cat sales.csv > data/q1.xlsx" });
+	assert.equal(redirect.decision.action, "block");
+	assert.deepEqual(redirect.prompts, [
+		"Pi wants to run a command that uses protected file(s):\n  Command: cat sales.csv > data/q1.xlsx\n" +
+			"  * sales.csv  (csv)  - command\n  * data/q1.xlsx  (xlsx)  - command, overwritten",
+	]);
+	assert.match(redirect.decision.reason ?? "", /It would read and change protected file\(s\): sales\.csv, data\/q1\.xlsx\./);
+
+	for (const [tool, command] of [
+		["bash", "echo done >> sales.csv"],
+		["bash", "python analyze.py 2> sales.csv"],
+		["bash", "python analyze.py --output sales.csv"],
+		["bash", "tee sales.csv"],
+		["bash", "cat <<'EOF' > sales.csv\ndone\nEOF"],
+		["powershell", "Set-Content sales.csv ok"],
+		["powershell", "Import-Csv test/a.csv | Export-Csv sales.csv"],
+	] as Array<[string, string]>) {
+		const run = await inspect(tool, { command });
+		assert.equal(run.decision.action, "block", command);
+		assert.match(run.prompts[0] ?? "", /\* sales\.csv  \(csv\)  - [^\n]*overwritten/, command);
+	}
+	// Naming the file in what a command prints is still no read and no write.
+	for (const command of ['echo "saved sales.csv"', "Write-Host saved sales.csv"]) {
+		const { decision, prompts } = await inspect("bash", { command });
+		assert.equal(decision.action, "allow", command);
+		assert.equal(prompts.length, 0, command);
+	}
+});
+
+test("code that saves to a protected file asks, where the code is", async (t) => {
+	const { inspect } = setup(t);
+	const saves = 'print(open("sales.csv").read())\nopen("sales.csv", "w").write("x")\n';
+	const written = await inspect("write", { path: "clean.py", content: saves });
+	assert.deepEqual(written.prompts, ["Pi wants to write clean.py. The code uses:\n  * sales.csv  (csv)  - line 1, line 2, overwritten"]);
+
+	const edited = await inspect("edit", { path: "analyze.py", edits: [{ oldText: 'print("done")', newText: 'open("sales.csv", "w").write("x")' }] });
+	assert.deepEqual(edited.prompts, ["Pi wants to edit analyze.py. The new code uses:\n  * sales.csv  (csv)  - line 5, overwritten"]);
+
+	// Inline code, and a script the command runs.
+	const inline = await inspect("bash", { command: "python -c 'open(\"sales.csv\", \"w\").write(\"x\")'" });
+	assert.match(inline.prompts[0] ?? "", /sales\.csv  \(csv\)  - [^\n]*inline code \(python\), overwritten/);
+	const script = setup(t, {}, { ...PROJECT, "saver.py": 'df.to_csv("sales.csv")\n' });
+	assert.match((await script.inspect("bash", { command: "python saver.py" })).prompts[0] ?? "", /sales\.csv  \(csv\)  - saver\.py:1, overwritten/);
+	const shellScript = setup(t, {}, { ...PROJECT, "save.sh": "echo x > sales.csv\n" });
+	assert.match((await shellScript.inspect("bash", { command: "bash save.sh" })).prompts[0] ?? "", /sales\.csv  \(csv\)  - save\.sh:1, overwritten/);
+});
+
+test("saving to a file that is not there is not asked about; reading it still is", async (t) => {
+	const { inspect } = setup(t);
+	for (const [tool, input] of [
+		["write", { path: "clean.py", content: 'df.to_csv("clean.csv")\nprint("saved")\n' }],
+		["bash", { command: "echo done > clean.csv" }],
+		["powershell", { command: "Out-File clean.csv" }],
+	] as Array<[string, ToolInput]>) {
+		const { decision, prompts } = await inspect(tool, input);
+		assert.equal(decision.action, "allow", tool);
+		assert.equal(prompts.length, 0, tool);
+	}
+});
+
+test("allowing a file to be read, for the session or by a never-ask path, does not allow overwriting it", async (t) => {
+	const { guard, inspect } = setup(t);
+	const read = await inspect("read", { path: "sales.csv" }, ALLOW_SESSION);
+	assert.equal(read.decision.action, "allow");
+	const write = await inspect("write", { path: "sales.csv", content: "x" }, BLOCK);
+	assert.equal(write.decision.action, "block");
+	assert.equal(write.prompts.length, 1);
+
+	// An answer about overwriting is remembered for the other ways of overwriting it, not for reading it.
+	const allowed = await inspect("bash", { command: "echo x > sales.csv" }, ALLOW_SESSION);
+	assert.equal(allowed.decision.action, "allow");
+	assert.equal((await inspect("edit", { path: "sales.csv", oldText: "a", newText: "b" })).prompts.length, 0);
+	assert.equal(guard.approvals().length, 2);
+	// Reading sales.csv was allowed earlier; another file is still asked about.
+	assert.equal((await inspect("read", { path: "sales.csv" })).prompts.length, 0);
+	assert.equal((await inspect("edit", { path: "test/a.csv", oldText: "a", newText: "b" })).prompts.length, 1);
+
+	// The other way round: an answer about overwriting is not an answer about reading.
+	const changed = setup(t);
+	await changed.inspect("bash", { command: "echo x > test/a.csv" }, ALLOW_SESSION);
+	assert.equal((await changed.inspect("read", { path: "test/a.csv" })).prompts.length, 1);
+
+	const never = setup(t, { allow: ["data/**"] });
+	assert.equal((await never.inspect("read", { path: "data/q1.xlsx" })).prompts.length, 0);
+	assert.equal((await never.inspect("write", { path: "data/q1.xlsx", content: "x" })).prompts.length, 1);
+});
+
+test("asking before an overwrite can be switched off; always block still stops it", async (t) => {
+	const { inspect } = setup(t, { overwrites: false, deny: ["env"] }, { ...PROJECT, ".env": "TOKEN=1\n" });
+	for (const [tool, input] of [
+		["write", { path: "sales.csv", content: "x" }],
+		["bash", { command: "echo x > sales.csv" }],
+		["write", { path: "clean.py", content: 'df.to_csv("sales.csv")\n' }],
+	] as Array<[string, ToolInput]>) {
+		const { decision, prompts } = await inspect(tool, input);
+		assert.equal(decision.action, "allow", tool);
+		assert.equal(prompts.length, 0, tool);
+	}
+	// Reading is still asked about.
+	assert.equal((await inspect("bash", { command: "cat sales.csv" })).prompts.length, 1);
+	const secret = await inspect("write", { path: ".env", content: "x" }, ALLOW_ONCE);
+	assert.equal(secret.decision.action, "block");
+	assert.equal(secret.prompts.length, 0);
+	assert.equal((await inspect("bash", { command: "echo x > .env" }, ALLOW_ONCE)).decision.action, "block");
+});
+
+test("with only the code in commands checked, a plain overwrite is not asked about; code that saves still is", async (t) => {
+	const { inspect } = setup(t, { shell: "code" });
+	assert.equal((await inspect("bash", { command: "echo x > sales.csv" })).prompts.length, 0);
+	const code = await inspect("bash", { command: "python -c 'open(\"sales.csv\", \"w\").write(\"x\")'" });
+	assert.equal(code.decision.action, "block");
+	assert.match(code.prompts[0] ?? "", /sales\.csv  \(csv\)  - [^\n]*inline code \(python\), overwritten/);
+	// The tools that write a file are not shell commands; they still ask.
+	assert.equal((await inspect("write", { path: "sales.csv", content: "x" })).prompts.length, 1);
+	// A file that is never to be read is not replaced, whatever the level.
+	const denied = setup(t, { shell: "code", deny: ["env"] }, { ...PROJECT, ".env": "A=1\n" });
+	const run = await denied.inspect("bash", { command: "echo x > .env" }, ALLOW_ONCE);
+	assert.equal(run.decision.action, "block");
+	assert.equal(run.prompts.length, 0);
+	assert.deepEqual(run.notes, ["FileGuard blocked this bash call: it would change .env."]);
+});
+
+test("without a window, a call that would overwrite a protected file is blocked and says so", async (t) => {
+	const { inspect } = setup(t);
+	const write = await inspect("write", { path: "sales.csv", content: "x" }, ALLOW_ONCE, false);
+	assert.equal(write.decision.action, "block");
+	assert.match(write.decision.reason ?? "", /It would change protected file\(s\): sales\.csv\./);
+	const both = await inspect("bash", { command: "cat sales.csv > data/q1.xlsx" }, ALLOW_ONCE, false);
+	assert.match(both.decision.reason ?? "", /It would read and change protected file\(s\): sales\.csv, data\/q1\.xlsx\./);
 });
 
 test("reading a protected file directly asks; other files do not", async (t) => {

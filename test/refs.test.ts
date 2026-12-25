@@ -162,6 +162,41 @@ test("shell redirects, output flags and output commands do not count", () => {
 	);
 });
 
+test("asked for writes, the scanner marks the names that are written; mentions still do not count", () => {
+	const types = ["csv", "xlsx", "env"];
+	// `!` marks a name that the code or the command writes.
+	const marked = (lines: string[], profile = PROFILES.generic) =>
+		findReferences(lines.join("\n"), types, profile, false, true).map((hit) => `${hit.ref}${hit.write ? "!" : ""}`);
+	assert.deepEqual(
+		marked(
+			[
+				'df.to_csv("clean.csv")',
+				'open("sales.csv", "w")',
+				'open("sales.csv", "a")',
+				'open("sales.csv")',
+				'pd.read_csv("sales.csv")',
+				'run(tool, output="r.csv")',
+				'output = "o.csv"',
+				'run(["tool", "--output", "x.xlsx"])',
+			],
+			PROFILES.python,
+		),
+		["clean.csv!", "sales.csv!", "sales.csv!", "sales.csv", "sales.csv", "r.csv!", "o.csv!", "x.xlsx!"],
+	);
+	// What is only said is neither read nor written.
+	assert.deepEqual(marked(['print(f"Wrote {n} rows to clean.csv")', 'assert os.path.exists("sales.csv")'], PROFILES.python), []);
+	assert.deepEqual(
+		marked(["echo done > sales.csv", "cat x.csv >> .env", "python analyze.py 2> err.csv", "cat sales.csv > clean.csv", "tee sales.csv", "cat sales.csv", 'echo "saved sales.csv"'], PROFILES.shell),
+		["sales.csv!", "x.csv", ".env!", "err.csv!", "sales.csv", "clean.csv!", "sales.csv!", "sales.csv"],
+	);
+	assert.deepEqual(
+		marked(["Out-File sales.csv", "Set-Content .env x", "Import-Csv sales.csv | Export-Csv clean.csv", "Write-Host saved clean.csv"], PROFILES.powershell),
+		["sales.csv!", ".env!", "sales.csv", "clean.csv!"],
+	);
+	// Not asked for writes, the scanner reports reads only, as it always did.
+	assert.deepEqual(refs(['df.to_csv("clean.csv")', 'open("sales.csv", "w")'], PROFILES.python, types), []);
+});
+
 test("URLs and globs are reported as written", () => {
 	const hits = findReferences('for f in glob.glob("data/*.xlsx"):\n    url = "https://h.test/a.csv"', EXTS, PROFILES.python);
 	assert.deepEqual(hits.map((hit) => hit.ref), ["data/*.xlsx", "https://h.test/a.csv"]);

@@ -53,6 +53,8 @@ export interface RefHit {
 	 * type in the same shape, as in `upload .csv files`, so the guard counts it only when the file is there.
 	 */
 	lone?: boolean;
+	/** The call writes the file instead of reading it: `to_csv("out.csv")`, `> out.csv`. Reported only when asked for. */
+	write?: boolean;
 }
 
 export interface Span {
@@ -185,7 +187,13 @@ const NON_READ_CALLS = new Set([
 	"file_put_contents", "create",
 ]);
 
-const NON_READ_CALL_PATTERN = /^(write|fwrite|createwrite|save|dump|print|sink|to_(csv|excel|json|parquet|sql|html|xml|stata|pickle|feather|orc|hdf|gbq|clipboard|latex|delta|ipc))|(writer|outputstream|error|exception|warning)$/;
+/** Calls that write the file they name: their names match this or they are in WRITE_CALLS. */
+const WRITE_CALL_PATTERN = /^(write|fwrite|createwrite|save|dump|sink|to_(csv|excel|json|parquet|sql|html|xml|stata|pickle|feather|orc|hdf|gbq|clipboard|latex|delta|ipc))|(writer|outputstream)$/;
+const WRITE_CALLS = new Set(["file_put_contents", "create"]);
+/** The calls of NON_READ_CALLS that do not write: they only mention a file. */
+const MENTION_CALLS = new Set([...NON_READ_CALLS].filter((name) => !WRITE_CALLS.has(name)));
+/** Calls whose names say that they only mention a file in a message or an error. */
+const MENTION_CALL_PATTERN = /^print|(error|exception|warning)$/;
 
 /** Shell commands that only print, or that write a file without showing it. */
 export const NON_READ_COMMANDS = new Set([
@@ -194,6 +202,9 @@ export const NON_READ_COMMANDS = new Set([
 	// commands that only change or create folders
 	"cd", "chdir", "mkdir", "rmdir", "pushd", "popd", "md", "rd", "set-location",
 ]);
+
+/** The shell commands among them that write the file they name. */
+export const WRITE_COMMANDS = new Set(["write", "out-file", "set-content", "add-content", "export-csv", "export-excel", "export-clixml", "tee", "tee-object"]);
 
 /** Keys and flags that name an output: `output:`, `--out`, `save_path=`, `exportTo`. */
 const OUTPUT_KEY = /^(out|o|dst|export|save|write|writ|dest|result|report|log)/i;
@@ -234,39 +245,64 @@ function enclosingCall(before: string): string | undefined {
 	return undefined;
 }
 
-export function isNonReadCall(name: string, after: string): boolean {
+/** Whether a call writes the file it names: `to_csv("out.csv")`, `open(path, "w")`, `write_text`. */
+export function isWriteCall(name: string, after: string): boolean {
 	const lower = name.toLowerCase();
-	if (NON_READ_CALL_PATTERN.test(lower) || NON_READ_CALLS.has(lower)) return true;
+	if (WRITE_CALL_PATTERN.test(lower) || WRITE_CALLS.has(lower)) return true;
 	// open(path, "w"): a file opened for writing is not read.
 	const args = after.split(/[);\n]/)[0] ?? "";
 	return lower === "open" && /["'][wax]b?\+?["']/.test(args);
 }
 
+/** Whether a call only mentions a file, as `print` and `os.path.exists` do. */
+function isMentionCall(name: string): boolean {
+	const lower = name.toLowerCase();
+	return MENTION_CALL_PATTERN.test(lower) || MENTION_CALLS.has(lower);
+}
+
+export function isNonReadCall(name: string, after: string): boolean {
+	return isWriteCall(name, after) || isMentionCall(name);
+}
+
+/** What a name is used for where it stands: read, written, or only mentioned. */
+type Usage = "read" | "write" | "mention";
+
 /** Whether a quoted string at `span` is used in a way that does not read the file. */
-function isNonReadString(text: string, span: Span, lineBefore: string): boolean {
+function usageOfString(text: string, span: Span, lineBefore: string): Usage {
 	// The code before the opening quote of the string.
 	const before = text.slice(Math.max(0, span.start - 401), span.start - 1);
 	const call = enclosingCall(before);
-	if (call !== undefined && call !== "" && isNonReadCall(call, text.slice(span.end, span.end + 200))) return true;
+	if (call !== undefined && call !== "") {
+		if (isWriteCall(call, text.slice(span.end, span.end + 200))) return "write";
+		if (isMentionCall(call)) return "mention";
+	}
 	const word = WORD_BEFORE.exec(before.slice(-80));
-	if (word && isOutputWord(word[1])) return true;
+	if (word && isOutputWord(word[1])) return "write";
 	// A `--output=path` string is itself an output.
 	const assignment = /^(--?[A-Za-z][\w-]*)=/.exec(text.slice(span.start, span.end));
-	if (assignment && isOutputWord(assignment[1])) return true;
-	return isNonReadBare(lineBefore);
+	if (assignment && isOutputWord(assignment[1])) return "write";
+	return usageOfBare(lineBefore);
 }
 
-/** Whether a bare word after `lineBefore` is used in a way that does not read the file. */
-function isNonReadBare(lineBefore: string): boolean {
-	// Redirect targets are written: `> out.csv`, `2>>out.csv`.
-	if (/(^|[^<>&\w])\d*>{1,2}\s*$/.test(lineBefore)) return true;
+/** Whether a bare word after `lineBefore` is the file a redirection writes: `> out.csv`, `2>> log.csv`. */
+function isRedirectTarget(lineBefore: string): boolean {
+	return /(^|[^<>&\w])\d*>{1,2}\s*$/.test(lineBefore);
+}
+
+/** What a bare word after `lineBefore` is used for. */
+function usageOfBare(lineBefore: string): Usage {
+	if (isRedirectTarget(lineBefore)) return "write";
 	const flag = /(?:^|\s)(--?[A-Za-z][\w-]*)(?:=|\s+)$/.exec(lineBefore);
-	if (flag && isOutputWord(flag[1])) return true;
+	if (flag && isOutputWord(flag[1])) return "write";
 	const cut = Math.max(lineBefore.lastIndexOf("|"), lineBefore.lastIndexOf(";"), lineBefore.lastIndexOf("&"), lineBefore.lastIndexOf("("));
 	const command = /^[\s.\[$@{]*(?:&\s*)?([A-Za-z_][\w.-]*)/.exec(lineBefore.slice(cut + 1));
-	if (command && NON_READ_COMMANDS.has(command[1].toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/i, ""))) return true;
+	if (command) {
+		const name = command[1].toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/i, "");
+		if (WRITE_COMMANDS.has(name)) return "write";
+		if (NON_READ_COMMANDS.has(name)) return "mention";
+	}
 	const key = /^\s*["']?([A-Za-z_][\w.-]*)["']?\s*[:=]/.exec(lineBefore);
-	return key !== null && isOutputWord(key[1]);
+	return key !== null && isOutputWord(key[1]) ? "write" : "read";
 }
 
 function lineEnd(text: string, from: number): number {
@@ -454,36 +490,36 @@ function named(ref: string, match: RegExpMatchArray): Pick<RefHit, "ref" | "ext"
 	return { ref, ext: match[2].toLowerCase(), ...(match[1] === undefined || match[1] === "" ? { lone: true } : {}) };
 }
 
-/** Finds references in one quoted string. */
-function fromString(text: string, span: Span, p: LanguageProfile, lineBefore: string, m: Matchers): RefHit[] {
+/** Finds references in one quoted string. `write` when the code writes the file it names. */
+function fromString(text: string, span: Span, p: LanguageProfile, m: Matchers, write: boolean): RefHit[] {
 	let content = text.slice(span.start, span.end);
-	if (isNonReadString(text, span, lineBefore)) return [];
 	// PowerShell's only escape is the backtick; backslashes elsewhere are kept, since they are
 	// common in Windows paths and raw strings.
 	if (p.escapeDouble === "`" && text[span.start - 1] === '"') content = content.replace(/`(.)/g, "$1");
 	const lead = content.length - content.trimStart().length;
+	const mark = (hit: RefHit): RefHit => (write ? { ...hit, write: true } : hit);
 	// A string may carry a flag: `--input=data.csv`.
 	const trimmed = plainName(content);
 	// A string that is a single name may hold template placeholders, as in `{dir}/file_{i}.csv`.
 	const asWhole = m.whole.exec(trimmed);
 	if (asWhole && !/\s/.test(trimmed) && stemOk(asWhole[1])) {
-		return [{ ...named(trimmed, asWhole), index: span.start + lead }];
+		return [mark({ ...named(trimmed, asWhole), index: span.start + lead })];
 	}
 	const asFolder = m.folder?.exec(trimmed);
 	if (asFolder && !/\s/.test(trimmed) && folderNameOk(asFolder[1])) {
-		return [{ ref: trimmed, ext: "", index: span.start + lead }];
+		return [mark({ ref: trimmed, ext: "", index: span.start + lead })];
 	}
 	const hits: RefHit[] = [];
 	for (const match of content.matchAll(m.inner)) {
 		if (!stemOk(match[1])) continue;
-		hits.push({ ...named(stripScheme(match[0]), match), index: span.start + match.index });
+		hits.push(mark({ ...named(stripScheme(match[0]), match), index: span.start + match.index }));
 	}
 	if (m.folder) {
 		for (const match of content.matchAll(m.folder)) {
 			const index = span.start + match.index;
 			// A name that ends with a type was already taken whole.
 			if (!folderNameOk(match[1]) || hits.some((hit) => hit.index === index)) continue;
-			hits.push({ ref: stripScheme(match[0]), ext: "", index });
+			hits.push(mark({ ref: stripScheme(match[0]), ext: "", index }));
 		}
 	}
 	return hits;
@@ -533,8 +569,11 @@ export function referencesIn(name: string, exts: readonly string[], paths: boole
  *
  * With `paths`, names of any file type are reported as well, because a path rule may protect a
  * folder whatever its files are called. The guard decides which of those names count.
+ *
+ * A name the code writes instead of reading (`to_csv("out.csv")`, `> out.csv`) is left out, unless
+ * `writes` asks for it; it then comes marked `write`. A name that is only mentioned never comes.
  */
-export function findReferences(text: string, exts: readonly string[], p: LanguageProfile, paths = false): RefHit[] {
+export function findReferences(text: string, exts: readonly string[], p: LanguageProfile, paths = false, writes = false): RefHit[] {
 	if (text.length === 0 || (exts.length === 0 && !paths)) return [];
 	const lower = text.toLowerCase();
 	if (!paths && !exts.some((ext) => lower.includes(`.${ext}`))) return [];
@@ -547,15 +586,18 @@ export function findReferences(text: string, exts: readonly string[], p: Languag
 	for (const span of lex(text, p)) {
 		if (span.kind === "string") {
 			const lineBefore = text.slice(lineStartOf(text, span.start), span.start);
-			hits.push(...fromString(text, span, p, lineBefore, m));
+			const usage = usageOfString(text, span, lineBefore);
+			if (usage === "mention" || (usage === "write" && !writes)) continue;
+			hits.push(...fromString(text, span, p, m, usage === "write"));
 		} else if (p.mode === "tokens") {
 			const chunk = text.slice(span.start, span.end);
 			for (const match of chunk.matchAll(bare)) {
 				if (!stemOk(match[1])) continue;
 				const index = span.start + match.index;
 				const lineBefore = text.slice(lineStartOf(text, index), index);
-				if (isNonReadBare(lineBefore)) continue;
-				hits.push({ ...named(stripScheme(match[0]), match), index });
+				const usage = usageOfBare(lineBefore);
+				if (usage === "mention" || (usage === "write" && !writes)) continue;
+				hits.push({ ...named(stripScheme(match[0]), match), index, ...(usage === "write" ? { write: true } : {}) });
 			}
 			if (m.folder) {
 				for (const match of chunk.matchAll(m.folder)) {
@@ -563,7 +605,7 @@ export function findReferences(text: string, exts: readonly string[], p: Languag
 					// A name that ends with a type was already taken whole.
 					if (!folderNameOk(match[1]) || hits.some((hit) => hit.index === index)) continue;
 					const lineBefore = text.slice(lineStartOf(text, index), index);
-					if (isNonReadBare(lineBefore)) continue;
+					if (usageOfBare(lineBefore) !== "read") continue;
 					hits.push({ ref: stripScheme(match[0]), ext: "", index });
 				}
 			}

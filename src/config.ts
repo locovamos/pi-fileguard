@@ -40,6 +40,11 @@ export interface FileGuardConfig {
 	allow: string[];
 	/** Also ask before `read` or `grep` open a protected file directly. */
 	directReads: boolean;
+	/**
+	 * Also ask before a protected file that is there is overwritten, whether by `write` or `edit`,
+	 * by a command, or by code Pi runs. A file that is not there yet is new and is not asked about.
+	 */
+	overwrites: boolean;
 	/** What to do when code reads files whose names it builds at run time. */
 	runtimeNames: RuntimeNamesLevel;
 	/** How much of a shell command to inspect: nothing, inline code and scripts, or every reference. */
@@ -88,6 +93,7 @@ export const DEFAULT_CONFIG: FileGuardConfig = {
 	deny: [],
 	allow: [],
 	directReads: true,
+	overwrites: true,
 	runtimeNames: "notify",
 	shell: "all",
 	followImports: 1,
@@ -211,6 +217,7 @@ export function mergeConfig(user: RawConfig = {}, project: RawConfig = {}, proje
 			allow: resolveList("allow", [], user.allow, undefined, projectLabel, problems),
 			codeExtensions: resolveList("codeExtensions", DEFAULT_CODE_EXTENSIONS, user.codeExtensions, project.codeExtensions, projectLabel, problems),
 			directReads: (user.directReads ?? true) || (project.directReads ?? false),
+			overwrites: (user.overwrites ?? true) || (project.overwrites ?? false),
 			runtimeNames: RUNTIME_NAMES_RANK[userRuntime] >= RUNTIME_NAMES_RANK[projectRuntime] ? userRuntime : projectRuntime,
 			shell: SHELL_RANK[userShell] >= SHELL_RANK[projectShell] ? userShell : projectShell,
 			followImports: Math.max(user.followImports ?? 1, project.followImports ?? 0),
@@ -239,7 +246,7 @@ export function parseConfig(value: unknown, label = CONFIG_FILENAME): ParsedConf
 	}
 	const source = value as Record<string, unknown>;
 
-	const readBool = (key: "enabled" | "directReads" | "bell" | "desktop") => {
+	const readBool = (key: "enabled" | "directReads" | "overwrites" | "bell" | "desktop") => {
 		const v = source[key];
 		if (v === undefined) return;
 		if (typeof v === "boolean") raw[key] = v;
@@ -270,6 +277,7 @@ export function parseConfig(value: unknown, label = CONFIG_FILENAME): ParsedConf
 
 	readBool("enabled");
 	readBool("directReads");
+	readBool("overwrites");
 	readBool("bell");
 	readBool("desktop");
 	readEnum("shell", ["off", "code", "all"]);
@@ -381,7 +389,7 @@ export class ConfigStore {
 	}
 
 	/** Sets a single setting in one scope. */
-	setValue<K extends "enabled" | "directReads" | "bell" | "desktop" | "shell" | "noUi" | "followImports" | "runtimeNames" | "menu">(
+	setValue<K extends "enabled" | "directReads" | "overwrites" | "bell" | "desktop" | "shell" | "noUi" | "followImports" | "runtimeNames" | "menu">(
 		scope: ConfigScope,
 		key: K,
 		value: FileGuardConfig[K],

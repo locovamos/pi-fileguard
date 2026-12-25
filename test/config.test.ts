@@ -132,6 +132,7 @@ test("without config files the defaults apply", () => {
 		deny: [],
 		allow: [],
 		directReads: true,
+		overwrites: true,
 		runtimeNames: "notify",
 		shell: "all",
 		followImports: 1,
@@ -142,6 +143,15 @@ test("without config files the defaults apply", () => {
 		menu: "screen",
 	});
 	assert.deepEqual(mergeConfig().problems, []);
+});
+
+test("asking before an overwrite is on by default; only the user switches it off", () => {
+	assert.equal(mergeConfig({ overwrites: false }).config.overwrites, false);
+	assert.equal(mergeConfig({ overwrites: false }, { overwrites: true }).config.overwrites, true);
+	assert.equal(mergeConfig({}, { overwrites: false }).config.overwrites, true);
+	assert.deepEqual(parseConfig({ overwrites: "no" }).raw, {});
+	assert.deepEqual(parseConfig({ overwrites: "no" }).problems, [`${CONFIG_FILENAME}: "overwrites" must be true or false`]);
+	assert.equal(parseConfig({ overwrites: false }).raw.overwrites, false);
 });
 
 test("how the menu looks is the user's own choice", () => {

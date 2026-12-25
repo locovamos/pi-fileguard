@@ -394,6 +394,8 @@ test("in the menu, each behaviour is chosen from its possible values, the curren
 		"3 levels deep",
 		"Terminal bell when a prompt appears: on",
 		"Off",
+		"Overwriting protected files: ask me first",
+		"Let it through without asking",
 		// Back from a question leaves the value as it is; Back from the page returns to the menu.
 		"When Pi has no window to ask in: blocks the call",
 		"Back",
@@ -406,6 +408,7 @@ test("in the menu, each behaviour is chosen from its possible values, the curren
 	assert.equal(store.config.runtimeNames, "block");
 	assert.equal(store.config.followImports, 3);
 	assert.equal(store.config.bell, false);
+	assert.equal(store.config.overwrites, false);
 	assert.equal(store.config.noUi, "block");
 	assert.equal(store.config.enabled, false);
 	assert.equal(seen.notes.at(-1), "info: FileGuard is now off.");
@@ -413,7 +416,8 @@ test("in the menu, each behaviour is chosen from its possible values, the curren
 
 	// The page shows each setting with its value in words, and a question marks the current value.
 	assert.equal(seen.titles[1], "How should FileGuard behave? Choose a line to change it.");
-	assert.deepEqual(seen.menus[1]?.slice(0, 3), [
+	assert.deepEqual(seen.menus[1]?.slice(0, 4), [
+		"Overwriting protected files: ask me first",
 		"Pi's own read and search tools: ask me first",
 		"Shell commands: every protected file named is checked",
 		"Code that builds file names at run time: tells me first",
@@ -432,7 +436,10 @@ test("in the menu, each behaviour is chosen from its possible values, the curren
 	assert.ok(seen.menus[7]?.includes("Files imported by a script: checked 3 levels deep"));
 	assert.equal(seen.titles[8], "Ring the terminal bell when a prompt appears?");
 	assert.deepEqual(seen.menus[8], ["On  (now)", "Off", "Back"]);
-	assert.deepEqual(seen.menus[10], ["Block the call  (now)", "Let it go ahead", "Back"]);
+	assert.equal(seen.titles[10], "Before Pi overwrites a protected file that is already there:");
+	assert.deepEqual(seen.menus[10], ["Ask me first  (now)", "Let it through without asking", "Back"]);
+	assert.ok(seen.menus[11]?.includes("Overwriting protected files: only always-block files are stopped"));
+	assert.deepEqual(seen.menus[12], ["Block the call  (now)", "Let it go ahead", "Back"]);
 	// The first page offers to turn the guard on again, and says that it is off.
 	assert.ok(seen.menus.at(-1)?.includes("Turn FileGuard on"));
 	assert.match(seen.titles.at(-1) ?? "", /^FileGuard is OFF\n/);
@@ -475,7 +482,7 @@ test("the menu stays short enough for a small terminal window", async (t) => {
 	script.push("Change how FileGuard behaves…", "Back", "Close");
 	await run("");
 	const page = seen.menus[1] ?? [];
-	assert.equal(page.length, 8);
+	assert.equal(page.length, 9);
 	assert.equal(page.at(-1), "Back");
 	assert.ok(rows("How should FileGuard behave? Choose a line to change it.", page) <= 22);
 	assert.ok([...full, ...page].every((line) => line.length <= 70), [...full, ...page].find((line) => line.length > 70));
@@ -625,7 +632,7 @@ test("in the panel, each rule says how it treats its files; choosing one drops i
 });
 
 test("in the panel, each behaviour shows its value; a value is chosen from its possible values", async (t) => {
-	const { store, seen, run } = setup(t, { panel: [pick(4), pick(1), pick(1), leave, pick(6)] });
+	const { store, seen, run } = setup(t, { panel: [pick(4), pick(2), pick(1), leave, pick(6)] });
 	await run("");
 	assert.equal(store.config.shell, "code");
 	assert.deepEqual(
@@ -636,6 +643,7 @@ test("in the panel, each behaviour shows its value; a value is chosen from its p
 	assert.deepEqual(
 		list?.page.items.map((item) => [item.icon, item.label, item.value, item.state]),
 		[
+			["✎", "Overwriting protected files", "ask me first", "on"],
 			["/", "Pi's own read and search tools", "ask me first", "on"],
 			[">", "Shell commands", "every command", "on"],
 			["*", "Code that builds file names at run time", "tell me", "warn"],
@@ -659,9 +667,9 @@ test("in the panel, each behaviour shows its value; a value is chosen from its p
 	assert.ok(values?.page.items.every((item) => item.help?.length === 1));
 	assert.equal(values?.index, 0);
 	// Back on the behaviours: the new value, and what changed. The pointer stayed on the setting.
-	assert.equal(changed?.page.items[1]?.value, "only code");
+	assert.equal(changed?.page.items[2]?.value, "only code");
 	assert.deepEqual(changed?.page.note, { text: "FileGuard now inspects the code in shell commands.", kind: "success" });
-	assert.equal(changed?.index, 1);
+	assert.equal(changed?.index, 2);
 	// Back on the first page, which still says what changed, with the pointer where it was.
 	assert.equal(main?.index, 4);
 	assert.equal(main?.page.note?.text, "FileGuard now inspects the code in shell commands.");
@@ -892,7 +900,7 @@ test("status lines name the settings", (t) => {
 		"Always block: (none)",
 		"Notify only: (none)",
 		"Never ask for: (none)",
-		"Direct reads: on   Shell commands: all   Import levels: 1",
+		"Direct reads: on   Overwrites: on   Shell commands: all   Import levels: 1",
 		"Bell: on   Desktop: off   Without a window: block",
 		"Names built at run time: notify",
 		"Approved this session: 0 path(s)",
@@ -916,7 +924,11 @@ test("completions suggest subcommands for the first word only", () => {
 		argumentCompletions("m")?.map((item) => item.value),
 		["menu"],
 	);
-	assert.equal(argumentCompletions("")?.length, 19);
+	assert.deepEqual(
+		argumentCompletions("o")?.map((item) => item.value),
+		["on", "off", "overwrite"],
+	);
+	assert.equal(argumentCompletions("")?.length, 20);
 	assert.equal(argumentCompletions("zzz"), null);
 	assert.equal(argumentCompletions("add p"), null);
 });

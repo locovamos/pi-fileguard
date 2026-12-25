@@ -55,6 +55,7 @@ const USAGE = [
 	"/fileguard on | off            turn the guard on or off",
 	"/fileguard forget              forget this session's approvals",
 	"/fileguard direct on|off       ask before the read and grep tools open a protected file",
+	"/fileguard overwrite on|off    ask before Pi overwrites a protected file that is there",
 	"/fileguard shell off|code|all  how much of a shell command to inspect",
 	"/fileguard bell on|off         ring the terminal bell when a prompt appears",
 	"/fileguard desktop on|off      also send a desktop notification",
@@ -79,6 +80,7 @@ const SUBCOMMANDS: Array<[string, string]> = [
 	["off", "turn the guard off"],
 	["forget", "forget this session's approvals"],
 	["direct", "ask before the read and grep tools open a protected file"],
+	["overwrite", "ask before a protected file that is there is overwritten"],
 	["shell", "how much of a shell command to inspect"],
 	["bell", "ring the terminal bell when a prompt appears"],
 	["desktop", "also send a desktop notification"],
@@ -111,7 +113,7 @@ export function statusLines(store: ConfigStore, guard: FileGuard): string[] {
 		`Always block: ${config.deny.join(", ") || "(none)"}`,
 		`Notify only: ${config.notify.join(", ") || "(none)"}`,
 		`Never ask for: ${config.allow.join(", ") || "(none)"}`,
-		`Direct reads: ${onOff(config.directReads)}   Shell commands: ${config.shell}   Import levels: ${config.followImports}`,
+		`Direct reads: ${onOff(config.directReads)}   Overwrites: ${onOff(config.overwrites)}   Shell commands: ${config.shell}   Import levels: ${config.followImports}`,
 		`Bell: ${onOff(config.bell)}   Desktop: ${onOff(config.desktop)}   Without a window: ${config.noUi}`,
 		`Names built at run time: ${config.runtimeNames}`,
 		`Approved this session: ${guard.approvals().length} path(s)`,
@@ -149,7 +151,7 @@ function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-type SwitchKey = "enabled" | "directReads" | "bell" | "desktop" | "shell" | "noUi" | "followImports" | "runtimeNames" | "menu";
+type SwitchKey = "enabled" | "directReads" | "overwrites" | "bell" | "desktop" | "shell" | "noUi" | "followImports" | "runtimeNames" | "menu";
 
 /** What a changed switch means, in words. */
 function described(scope: ConfigScope, key: SwitchKey, value: FileGuardConfig[SwitchKey]): string {
@@ -160,6 +162,8 @@ function described(scope: ConfigScope, key: SwitchKey, value: FileGuardConfig[Sw
 			return `FileGuard is now ${onOff(value === true)}${where}.`;
 		case "directReads":
 			return `FileGuard ${value === true ? "now asks before" : "no longer asks before"} the read and grep tools open a protected file${where}.`;
+		case "overwrites":
+			return `FileGuard ${value === true ? "now asks before" : "no longer asks before"} a protected file that is there is overwritten${where}.`;
 		case "shell":
 			return `FileGuard now inspects ${value === "off" ? "nothing in" : value === "code" ? "the code in" : "every protected file named in"} shell commands${where}.`;
 		case "noUi":
@@ -339,11 +343,12 @@ export async function runFileGuardCommand(args: string, store: ConfigStore, guar
 		case "forget":
 			return announce(changes.forget());
 		case "direct":
+		case "overwrite":
 		case "bell":
 		case "desktop": {
 			const value = parseOnOff(words[0]);
 			if (value === undefined) return announce(`Usage: /fileguard ${command} on|off`, "warning");
-			const key = command === "direct" ? "directReads" : command;
+			const key = command === "direct" ? "directReads" : command === "overwrite" ? "overwrites" : command;
 			return attempt(() => changes.set(key, value));
 		}
 		case "shell": {
@@ -489,7 +494,7 @@ function mainEntries(store: ConfigStore, guard: FileGuard, scope: ConfigScope): 
 		if (config.allow.length > 0) entries.push({ act: "unallow", icon: "↺", label: MENU.unallow, help: "Remove an exception, so FileGuard asks again." });
 	}
 	if (approvals > 0) entries.push({ act: "forget", icon: "⌫", label: forgetLabel(approvals), help: "Pi asks again for the files you allowed earlier in this session." });
-	entries.push({ act: "behaviour", icon: "≡", label: MENU.behaviour, help: "Shell commands, code that builds file names at run time, the bell, and more." });
+		entries.push({ act: "behaviour", icon: "≡", label: MENU.behaviour, help: "Overwriting a protected file, shell commands, code that builds file names at run time, the bell, and more." });
 	entries.push(
 		config.enabled
 			? { act: "toggle", icon: "○", label: MENU.turnOff, help: "Pauses everything until you turn it on again. Nothing is asked and nothing is blocked." }
@@ -889,6 +894,20 @@ const HOW_RUNTIME: Record<RuntimeNamesLevel, string> = { notify: "tells me first
 
 /** The settings of the behaviour page, most useful first. */
 const BEHAVIOUR: Behaviour[] = [
+	{
+		key: "overwrites",
+		icon: "✎",
+		name: "Overwriting protected files",
+		help: "Before Pi replaces a protected file that is already there, with its write and edit tools, a command, or code it runs. A new file is not asked about.",
+		value: (config) => (config.overwrites ? "ask me first" : "only always-block files are stopped"),
+		short: (config) => (config.overwrites ? "ask me first" : "not checked"),
+		state: (config) => (config.overwrites ? "on" : "off"),
+		question: "Before Pi overwrites a protected file that is already there:",
+		answers: [
+			{ value: true, label: "Ask me first", help: "A prompt appears before Pi replaces the file, with its tools, a command or code it runs." },
+			{ value: false, label: "Let it through without asking", help: "Only a file set to always block is still protected from being overwritten." },
+		],
+	},
 	{
 		key: "directReads",
 		icon: "/",

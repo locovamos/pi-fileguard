@@ -19,6 +19,7 @@ import {
 	findFiles,
 	globToRegExp,
 	isDirectory,
+	isRegularFile,
 	matchesPattern,
 	toDisplay,
 	toPosix,
@@ -68,6 +69,8 @@ const RANK: Record<Level, number> = { notify: 1, ask: 2, deny: 3 };
 
 const ALLOW: GuardDecision = { action: "allow" };
 const NOTHING: Collected = { action: "", refs: [] };
+/** Marks a path in the remembered approvals whose file may be changed in this session, not only read. */
+const CHANGE = "change:";
 /** Tools whose calls are inspected. */
 const HANDLED_TOOLS = new Set(["write", "edit", "read", "grep", "bash", "powershell"]);
 /** Files listed in one prompt. */
@@ -92,6 +95,23 @@ const names = (findings: Finding[]): string => findings.map((finding) => finding
 /** Reads with names built at run time, with where they are: `line 3 (open(folder + "/" + name))`. */
 const reads = (findings: Finding[]): string => findings.map((finding) => `${finding.sources[0]} (${finding.display})`).join(", ");
 
+/** What a call would do to the files it is blocked for: `read A`, `change B`, `read A and change B`. */
+const touches = (findings: Finding[]): string => {
+	const read = findings.filter((finding) => !finding.overwrite);
+	const change = findings.filter((finding) => finding.overwrite);
+	return [
+		...(read.length > 0 ? [`read ${names(read)}`] : []),
+		...(change.length > 0 ? [`change ${names(change)}`] : []),
+	].join(" and ");
+};
+
+/** `read`, `change` or `read and change`: what a call would do to the files of one message. */
+const verbs = (findings: Finding[]): string => {
+	const read = findings.some((finding) => !finding.overwrite);
+	const change = findings.some((finding) => finding.overwrite);
+	return read && change ? "read and change" : change ? "change" : "read";
+};
+
 /** A name found in code or in a command, before it is resolved to a file. */
 interface RawRef {
 	ref: string;
@@ -109,6 +129,8 @@ interface RawRef {
 	built?: boolean;
 	/** The name is a dot and more with no folder before it, as `.env`; it counts only when the file is there. */
 	lone?: boolean;
+	/** The call replaces the file's content instead of reading it: the target of `write`, `> sales.csv`, `to_csv("sales.csv")`. */
+	overwrite?: boolean;
 }
 
 /** A read whose name the code builds at run time, so that no file can be named for it. */
@@ -121,7 +143,11 @@ interface RawRuntime {
 
 /** What a tool call is about, and the protected names in it. */
 interface Collected {
-	action: string;
+	/**
+	 * The first line of the prompt: what the call is about. It is given the files listed under
+	 * it, since what the call does to them may only be known then.
+	 */
+	action: string | ((listed: Finding[]) => string);
 	/** A second line under the action, such as the command that was typed. */
 	detail?: string;
 	/** What the call is about, for messages: `x.py`, `this command`. */
@@ -151,6 +177,8 @@ interface Finding {
 	missing: boolean;
 	/** Not a file that can be named: a read whose name the code builds at run time. */
 	runtime?: boolean;
+	/** The call would replace the file's content, not only read it. */
+	overwrite?: boolean;
 }
 
 /** What covers a file: how much protection a rule gives, and the rule as the user wrote it. */
@@ -220,16 +248,25 @@ function readText(path: string): string | undefined {
 	}
 }
 
+/** The first line of the prompt, for the files listed under it. */
+function actionOf(collected: Collected, listed: Finding[]): string {
+	return typeof collected.action === "function" ? collected.action(listed) : collected.action;
+}
+
 /** The prompt the user sees. */
 export function buildTitle(collected: Collected, findings: Finding[]): string {
-	const lines = [truncate(collected.action, LINE_WIDTH)];
+	const lines = [truncate(actionOf(collected, findings), LINE_WIDTH)];
 	if (collected.detail) lines.push(truncate(`  ${collected.detail}`, LINE_WIDTH));
 	for (const finding of findings.slice(0, MAX_LISTED)) {
 		let line = `  * ${finding.display}  (${finding.rule}`;
 		if (finding.pattern) line += finding.missing ? ", pattern with no match yet" : ", pattern";
 		else if (finding.missing) line += ", not found";
 		line += ")";
-		if (finding.sources.length > 0) line += `  - ${finding.sources.slice(0, 2).join(", ")}`;
+		if (finding.sources.length > 0) {
+			// The heading already says that `write` and `edit` replace the file.
+			const own = finding.sources.length === 1 && (finding.sources[0] === "write" || finding.sources[0] === "edit");
+			line += `  - ${finding.sources.slice(0, 2).join(", ")}${finding.overwrite && !own ? ", overwritten" : ""}`;
+		}
 		lines.push(truncate(line, LINE_WIDTH));
 	}
 	if (findings.length > MAX_LISTED) lines.push(`  * and ${findings.length - MAX_LISTED} more`);
@@ -316,9 +353,10 @@ export class FileGuard {
 			if (denied.length > 0) {
 				const filesDenied = denied.filter((finding) => !finding.runtime);
 				const builtDenied = denied.filter((finding) => finding.runtime);
+				const change = filesDenied.some((finding) => finding.overwrite);
 				host.notify(
 					`FileGuard blocked this ${toolName} call: ${[
-						filesDenied.length > 0 ? `it would read ${names(filesDenied)}` : "",
+						filesDenied.length > 0 ? `it would ${touches(filesDenied)}` : "",
 						builtDenied.length > 0 ? `its code reads files whose names are built at run time (${reads(builtDenied)})` : "",
 					]
 						.filter(Boolean)
@@ -329,9 +367,9 @@ export class FileGuard {
 					action: "block",
 					reason: [
 						filesDenied.length > 0
-							? `FileGuard: the user has set that ${names(filesDenied)} must never be read. ` +
-								"Do not try to reach these files another way (renaming, copying, linking, another tool or a shell command), " +
-								"and do not guess at other files in a folder that is off limits. Ask the user to change the rule with /fileguard if they want this read."
+							? `FileGuard: the user has set that ${names(filesDenied)} must never be read${change ? " or changed" : ""}. ` +
+								`Do not try to ${change ? "reach or change these files" : "reach these files"} another way (renaming, copying, linking, another tool or a shell command), ` +
+								`and do not guess at other files in a folder that is off limits. Ask the user to change the rule with /fileguard if they want ${change ? "this" : "this read"}.`
 							: "",
 						builtDenied.length > 0
 							? "FileGuard: the user has set that code which reads files whose names are not written in the code is not allowed, " +
@@ -348,7 +386,7 @@ export class FileGuard {
 			const ask = visible.filter((finding) => finding.level === "ask");
 			const notes = visible.filter((finding) => finding.level === "notify");
 			if (notes.length > 0) {
-				host.notify(`FileGuard: ${collected.action} ${names(notes)}`, "warning");
+				host.notify(`FileGuard: ${actionOf(collected, notes)} ${names(notes)}`, "warning");
 			}
 			if (ask.length === 0) return ALLOW;
 
@@ -359,28 +397,30 @@ export class FileGuard {
 					action: "block",
 					reason:
 						`FileGuard blocked this ${toolName} call because Pi has no window to ask in. ` +
-						`It would read protected file(s): ${listed}. To let it through, add their paths to "allow" in fileguard.json, ` +
+						`It would ${verbs(ask)} protected file(s): ${listed}. To let it through, add their paths to "allow" in fileguard.json, ` +
 						'set "noUi" to "allow" there, or start Pi with PI_FILEGUARD=off.',
 				};
 			}
 
 			// When only names built at run time are asked about, the heading says so.
-			const shown = ask.every((finding) => finding.runtime) ? { ...collected, action: collected.runtimeAction ?? collected.action } : collected;
+			const shown = ask.every((finding) => finding.runtime) ? { ...collected, action: collected.runtimeAction ?? actionOf(collected, ask) } : { ...collected, action: actionOf(collected, ask) };
 			const title = buildTitle(shown, ask);
 			host.alert(title);
 			const choice = await host.select(title, [...OPTIONS]);
 			if (choice === ALLOW_ONCE) return ALLOW;
 			if (choice === ALLOW_SESSION) {
-				for (const finding of ask) this.approved.add(finding.key);
+				// Allowance to read a file is not allowance to change it, so that is remembered apart.
+				for (const finding of ask) this.approved.add((finding.overwrite ? CHANGE : "") + finding.key);
 				return ALLOW;
 			}
 			const advice = collected.advice ? ` ${collected.advice}` : "";
+			const named = ask.filter((finding) => !finding.runtime);
 			return {
 				action: "block",
 				reason: [
-					ask.some((finding) => !finding.runtime)
-						? `FileGuard: the user did not allow this call. It would read protected file(s): ${names(ask.filter((finding) => !finding.runtime))}. ` +
-							"Do not try to reach these files another way (renaming, copying, linking, another tool or a shell command). " +
+					named.length > 0
+						? `FileGuard: the user did not allow this call. It would ${verbs(named)} protected file(s): ${names(named)}. ` +
+							`Do not try to ${named.some((finding) => finding.overwrite) ? "reach or change these files" : "reach these files"} another way (renaming, copying, linking, another tool or a shell command). ` +
 							"Ask the user how to proceed; they can allow a path with /fileguard allow <path>."
 						: "",
 					ask.some((finding) => finding.runtime)
@@ -424,17 +464,54 @@ export class FileGuard {
 		const path = text(input.path);
 		const content = text(input.content);
 		if (path === undefined || content === undefined) return NOTHING;
-		const profile = profileForFile(path, this.codeExts);
-		if (!profile) return NOTHING;
 		const target = resolve(this.cwd, path);
 		const file = toDisplay(target, this.cwd);
+		// Writing over a protected file asks like reading it. The file itself is judged before what
+		// the new content would read.
+		const own = this.overwritten(target, "write");
+		const profile = profileForFile(path, this.codeExts);
+		if (!profile) return own ? { action: "Pi wants to overwrite this protected file:", subject: file, refs: [own] } : NOTHING;
 		const scanned = this.code(content, profile, [this.cwd, dirname(target)], false, (index) => `line ${lineNumberAt(content, index)}`);
+		const ownKey = own ? canonicalPath(target) : undefined;
 		return {
-			action: `Pi wants to write ${file}. The code reads:`,
+			// What the code does to the files it names is known once they are found.
+			action: (listed) => {
+				const code = listed.filter((finding) => finding.key !== ownKey);
+				const what = code.length === 0 ? "" : `. The code ${code.some((finding) => finding.overwrite) ? "uses" : "reads"}:`;
+				return own ? `Pi wants to overwrite this protected file${what}` : `Pi wants to write ${file}${what}`;
+			},
 			subject: file,
 			runtimeAction: `Pi wants to write ${file}. The code reads files whose names are built at run time:`,
-			refs: scanned.refs,
+			// The file itself comes first, then what its code touches.
+			refs: [...(own ? [own] : []), ...scanned.refs],
 			unknown: scanned.unknown,
+		};
+	}
+
+	/**
+	 * The file a `write` or `edit` call would replace, when a rule covers it and it is there. A file
+	 * that does not exist yet is new, and nothing in it can be lost.
+	 */
+	private overwritten(target: string, source: "write" | "edit"): RawRef | undefined {
+		if (!isRegularFile(target)) return undefined;
+		const rule = this.ruleOf(target);
+		if (rule === undefined) return undefined;
+		// With the asking switched off, only a file that is never to be read still counts.
+		const denyOnly = !this.config.overwrites;
+		if (denyOnly && rule.level !== "deny") return undefined;
+		return { ref: target, source, baseDirs: [this.cwd], denyOnly, overwrite: true };
+	}
+
+	/** A name the scanner reported, as a reference to resolve. */
+	private reference(hit: { ref: string; lone?: boolean; write?: boolean }, source: string, baseDirs: string[], denyOnly: boolean): RawRef {
+		const overwrite = hit.write === true;
+		return {
+			ref: hit.ref,
+			source,
+			baseDirs,
+			denyOnly: denyOnly || (overwrite && !this.config.overwrites),
+			lone: hit.lone,
+			...(overwrite ? { overwrite: true } : {}),
 		};
 	}
 
@@ -448,25 +525,32 @@ export class FileGuard {
 	): { refs: RawRef[]; unknown: RawRuntime[] } {
 		const runtime = findRuntimeNames(content, this.protectedExts, profile, this.usesPaths);
 		// A name that was followed through variables stands for the literals it was made of.
-		const hits = findReferences(content, this.protectedExts, profile, this.usesPaths).filter(
+		const hits = findReferences(content, this.protectedExts, profile, this.usesPaths, true).filter(
 			(hit) => !runtime?.covered.some(([start, end]) => start <= hit.index && hit.index < end),
 		);
-		const refs: RawRef[] = hits.map((hit) => ({ ref: hit.ref, source: at(hit.index), baseDirs, denyOnly, lone: hit.lone }));
-		for (const hit of runtime?.refs ?? []) refs.push({ ref: hit.ref, source: at(hit.index), baseDirs, denyOnly, folder: hit.folder, built: hit.ref.includes("{"), lone: hit.lone });
-		return { refs, unknown: (runtime?.unknown ?? []).map((hit) => ({ text: hit.text, origin: hit.origin, source: at(hit.index) })) };
+		const found: Array<[number, RawRef]> = hits.map((hit) => [hit.index, this.reference(hit, at(hit.index), baseDirs, denyOnly)]);
+		for (const hit of runtime?.refs ?? []) {
+			found.push([hit.index, { ref: hit.ref, source: at(hit.index), baseDirs, denyOnly, folder: hit.folder, built: hit.ref.includes("{"), lone: hit.lone }]);
+		}
+		// From top to bottom, so that the places of one file are listed in the order they are read.
+		found.sort((a, b) => a[0] - b[0]);
+		return { refs: found.map(([, ref]) => ref), unknown: (runtime?.unknown ?? []).map((hit) => ({ text: hit.text, origin: hit.origin, source: at(hit.index) })) };
 	}
 
 	private collectEdit(input: ToolInput): Collected {
 		const path = text(input.path);
 		if (path === undefined) return NOTHING;
+		const target = resolve(this.cwd, path);
+		const file = toDisplay(target, this.cwd);
+		// Pi is about to change this file; what the new lines would read comes after that.
+		const own = this.overwritten(target, "edit");
 		const profile = profileForFile(path, this.codeExts);
-		if (!profile) return NOTHING;
+		if (!profile) return own ? { action: "Pi wants to edit this protected file:", subject: file, refs: [own] } : NOTHING;
 		const single = (value: unknown) => {
 			const edit = value as Record<string, unknown> | null;
 			return edit !== null && typeof edit === "object" ? { oldText: text(edit.oldText), newText: text(edit.newText) } : undefined;
 		};
 		const edits = Array.isArray(input.edits) ? input.edits.map(single) : [single({ oldText: input.oldText, newText: input.newText })];
-		const target = resolve(this.cwd, path);
 		const existing = readText(target);
 		const refs: RawRef[] = [];
 		const unknown: RawRuntime[] = [];
@@ -481,12 +565,17 @@ export class FileGuard {
 			refs.push(...scanned.refs);
 			unknown.push(...scanned.unknown);
 		}
-		const file = toDisplay(target, this.cwd);
+		const ownKey = own ? canonicalPath(target) : undefined;
 		return {
-			action: `Pi wants to edit ${file}. The new code reads:`,
+			// What the new lines do to the files they name is known once they are found.
+			action: (listed) => {
+				const code = listed.filter((finding) => finding.key !== ownKey);
+				const what = code.length === 0 ? "" : `. The new code ${code.some((finding) => finding.overwrite) ? "uses" : "reads"}:`;
+				return own ? `Pi wants to edit this protected file${what}` : `Pi wants to edit ${file}${what}`;
+			},
 			subject: file,
 			runtimeAction: `Pi wants to edit ${file}. The new code reads files whose names are built at run time:`,
-			refs,
+			refs: [...(own ? [own] : []), ...refs],
 			unknown,
 		};
 	}
@@ -584,8 +673,8 @@ export class FileGuard {
 		if (level === "all" || this.hasDeny) {
 			for (const segment of analysis.segments) {
 				const piece = analysis.masked.slice(segment.start, segment.end);
-				for (const hit of findReferences(piece, this.protectedExts, profile, this.usesPaths)) {
-					refs.push({ ref: hit.ref, source: "command", baseDirs: [segment.cwd], denyOnly: level !== "all", lone: hit.lone });
+				for (const hit of findReferences(piece, this.protectedExts, profile, this.usesPaths, true)) {
+					refs.push(this.reference(hit, "command", [segment.cwd], level !== "all"));
 				}
 			}
 		}
@@ -655,7 +744,7 @@ export class FileGuard {
 			const analysis = analyzeShell(content, { flavor, cwd: script.cwd, codeExtensions: this.codeExts });
 			const runtime = shellRuntimeNames(analysis.segments, flavor, this.protectedExts, this.usesPaths);
 			scanned = {
-				refs: findReferences(content, this.protectedExts, profile, this.usesPaths).map((hit) => ({ ref: hit.ref, source: at(hit.index), baseDirs, denyOnly, lone: hit.lone })),
+				refs: findReferences(content, this.protectedExts, profile, this.usesPaths, true).map((hit) => this.reference(hit, at(hit.index), baseDirs, denyOnly)),
 				unknown: runtime.unknown.map((hit) => ({ text: hit.text, origin: hit.origin, source: at(hit.index) })),
 			};
 			for (const hit of runtime.refs) {
@@ -749,7 +838,9 @@ export class FileGuard {
 				if (!found || (ref.denyOnly && found.level !== "deny")) return;
 				const known = findings.get(candidate.key);
 				if (known) {
+					// A file that the call reads and replaces is reported as replaced.
 					if (RANK[found.level] > RANK[known.level]) Object.assign(known, found);
+					if (ref.overwrite && !known.overwrite) known.overwrite = true;
 					if (!known.sources.includes(ref.source)) known.sources.push(ref.source);
 				} else {
 					const finding: Finding = { ...candidate, ...found, sources: [ref.source] };
@@ -773,7 +864,7 @@ export class FileGuard {
 				);
 				continue;
 			}
-			if (hasGlobChars(ref.ref)) {
+			if (hasGlobChars(ref.ref) && !ref.overwrite) {
 				const expansion = expandGlob(ref.ref, base, GLOB_LIMIT);
 				for (const file of expansion.files) {
 					add({ key: canonicalPath(file), canonical: file, display: toDisplay(file, this.cwd), pattern: false, missing: false }, file);
@@ -790,17 +881,26 @@ export class FileGuard {
 			if (isDirectory(absolute)) continue;
 			const exists = existsSync(absolute);
 			// A sentence can mention a file type in the shape of `.csv`; a file that is only a dot and more is read only when it is there.
-			if (ref.lone && !exists) continue;
-			add({ key: canonicalPath(absolute), canonical: absolute, display: exists ? toDisplay(absolute, this.cwd) : ref.ref, pattern: false, missing: !exists }, absolute);
+			// So is a file the call would overwrite: one that is not there yet is new, and nothing in it is lost.
+			if ((ref.lone || ref.overwrite) && !exists) continue;
+			add(
+				{ key: canonicalPath(absolute), canonical: absolute, display: exists ? toDisplay(absolute, this.cwd) : ref.ref, pattern: false, missing: !exists, ...(ref.overwrite ? { overwrite: true } : {}) },
+				absolute,
+			);
 		}
 		return [...findings.values()];
 	}
 
 	private isAllowed(finding: Finding): boolean {
 		// Approving a folder for the session approves the files in it.
-		if (this.approved.has(finding.key) || [...this.approved].some((key) => key.endsWith("/") && finding.key.startsWith(key))) return true;
+		const keys = [...this.approved];
+		const covers = (key: string): boolean => keys.includes(key) || keys.some((approved) => approved.endsWith("/") && key.startsWith(approved));
 		// A read whose name is built at run time names no path that a pattern could match.
-		if (finding.runtime || this.allowPatterns.length === 0) return false;
+		if (finding.runtime) return false;
+		// Reading the file was allowed, for the session or by a never-ask path. Replacing it was not.
+		if (finding.overwrite) return covers(CHANGE + finding.key);
+		if (covers(finding.key)) return true;
+		if (this.allowPatterns.length === 0) return false;
 		const target = canonicalPath(finding.canonical);
 		// A pattern that covers a folder covers the folder itself, not only what is below it.
 		const folder = finding.key.endsWith("/") ? finding.key : undefined;

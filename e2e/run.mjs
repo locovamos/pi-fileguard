@@ -60,6 +60,7 @@ const steps = {
 	write: (path, content) => [{ tool: "write", args: { path, content } }, { text: "done" }],
 	bash: (command) => [{ tool: "bash", args: { command } }, { text: "done" }],
 	edit: () => [{ tool: "edit", args: EDIT }, { text: "done" }],
+	editFile: (path, oldText, newText) => [{ tool: "edit", args: { path, edits: [{ oldText, newText }] } }, { text: "done" }],
 	read: (path) => [{ tool: "read", args: { path } }, { text: "done" }],
 	grep: (pattern, path) => [{ tool: "grep", args: { pattern, path } }, { text: "done" }],
 	grepWhole: (pattern, glob) => [{ tool: "grep", args: glob === undefined ? { pattern } : { pattern, glob } }, { text: "done" }],
@@ -113,6 +114,20 @@ const SCRIPT = {
 	dotcode: steps.write("envread2.py", 'print(open(".env").read())\n'),
 	dotprose: steps.bash('git commit -m "handles .csv and .xlsx files"'),
 	dotdots: steps.bash("ls -a && echo ..."),
+	// Writing over a protected file that is there.
+	overwritedata: steps.write("sales.csv", "region,amount\nnorth,99\n"),
+	overwritenew: steps.write("clean.csv", "region,amount\n"),
+	overeditdata: steps.editFile("sales.csv", "north,10", "north,99"),
+	overeditnotes: steps.editFile("notes.txt", "plain", "fancy"),
+	overredirect: steps.bash("echo extra >> sales.csv"),
+	overredirect2: steps.bash("echo extra >> sales2.csv"),
+	overmention: steps.bash('echo "saved sales.csv"'),
+	overread: steps.read("sales.csv"),
+	overreadsales2: steps.read("sales2.csv"),
+	overcode: steps.write("clean.py", 'import pandas as pd\ndf = pd.read_csv("sales2.csv")\ndf.to_csv("sales2.csv")\n'),
+	overcodenew: steps.write("fresh.py", 'import pandas as pd\npd.DataFrame({"a": [1]}).to_csv("fresh.csv")\n'),
+	overheredoc: steps.bash("cat <<'EOF' > sales2.csv\nextra\nEOF"),
+	overdeny: steps.write("big.parquet", "replaced\n"),
 };
 const DEFAULT_ASK = "csv, tsv, xlsx, xlsm, xls, docx, doc";
 /** An answer that dismisses the dialog, as Escape does. */
@@ -456,7 +471,7 @@ try {
 			"Always block: (none)",
 			"Notify only: (none)",
 			"Never ask for: (none)",
-			"Direct reads: on   Shell commands: all   Import levels: 1",
+			"Direct reads: on   Overwrites: on   Shell commands: all   Import levels: 1",
 			"Bell: on   Desktop: off   Without a window: block",
 			"Names built at run time: notify",
 			"Approved this session: 1 path(s)",
@@ -740,7 +755,7 @@ try {
 			"Always block: parquet, private/",
 			"Notify only: (none)",
 			"Never ask for: (none)",
-			"Direct reads: on   Shell commands: all   Import levels: 1",
+			"Direct reads: on   Overwrites: on   Shell commands: all   Import levels: 1",
 			"Bell: on   Desktop: off   Without a window: block",
 			"Names built at run time: notify",
 			"Approved this session: 0 path(s)",
@@ -1057,6 +1072,118 @@ for (const [label, extra, rule] of [
 		await dot?.stop();
 		if (results.some((result) => !result.ok) || VERBOSE) console.log("------ Pi stderr (tail) ------\n" + stderrTail(dot));
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Writing over a protected file that is there
+// ---------------------------------------------------------------------------
+const overProject = makeProject();
+const overAgent = makeAgent();
+let over;
+try {
+	over = await new PiRpc({ project: overProject, agentDir: overAgent, scriptPath, args: ["--tools", "read,bash,edit,write"] }).ready();
+	const SALES = readFileSync(join(overProject, "sales.csv"), "utf8");
+
+	await scenario("write and edit ask before they replace a protected file that is there; Block leaves it as it was", async () => {
+		const written = await prompt(over, "overwritedata", ["Block"]);
+		assert.equal(written.selects.length, 1, JSON.stringify(written.selects));
+		assert.equal(written.selects[0].title, "Pi wants to overwrite this protected file:\n  * sales.csv  (csv)  - write");
+		assert.deepEqual(written.selects[0].options, ["Allow once", "Allow for this session", "Block"]);
+		assert.equal(written.tools[0].isError, true);
+		assert.match(textOf(written.tools[0].result), /the user did not allow this call\. It would change protected file\(s\): sales\.csv\./);
+		assert.equal(readFileSync(join(overProject, "sales.csv"), "utf8"), SALES);
+
+		const edited = await prompt(over, "overeditdata", ["Block"]);
+		assert.equal(edited.selects[0]?.title, "Pi wants to edit this protected file:\n  * sales.csv  (csv)  - edit");
+		assert.equal(edited.tools[0].isError, true);
+		assert.equal(readFileSync(join(overProject, "sales.csv"), "utf8"), SALES);
+	});
+
+	await scenario("a file that is not there yet is written without a prompt, whatever its type", async () => {
+		const fresh = await prompt(over, "overwritenew");
+		assert.equal(fresh.selects.length, 0, JSON.stringify(fresh.selects));
+		assert.equal(existsSync(join(overProject, "clean.csv")), true);
+		const notes = await prompt(over, "overeditnotes");
+		assert.equal(notes.selects.length, 0);
+		assert.match(readFileSync(join(overProject, "notes.txt"), "utf8"), /fancy/);
+	});
+
+	await scenario("Allow once lets that one call through", async () => {
+		const once = await prompt(over, "overwritedata", ["Allow once"]);
+		assert.equal(once.selects.length, 1);
+		assert.equal(once.tools[0].isError, false, textOf(once.tools[0].result));
+		assert.match(readFileSync(join(overProject, "sales.csv"), "utf8"), /north,99/);
+		// The next call is asked about again.
+		assert.equal((await prompt(over, "overeditdata", ["Block"])).selects.length, 1);
+	});
+
+	await scenario("a command or a piece of code that overwrites a protected file asks; naming it is not enough", async () => {
+		const redirected = await prompt(over, "overredirect", ["Block"]);
+		assert.equal(redirected.selects[0]?.title, "Pi wants to run a command that uses protected file(s):\n  Command: echo extra >> sales.csv\n  * sales.csv  (csv)  - command, overwritten");
+		assert.equal(redirected.tools[0].isError, true);
+		assert.equal(readFileSync(join(overProject, "sales.csv"), "utf8"), "region,amount\nnorth,99\n");
+		assert.equal((await prompt(over, "overmention")).selects.length, 0);
+
+		const code = await prompt(over, "overcode", ["Block"]);
+		assert.equal(code.selects[0]?.title, "Pi wants to write clean.py. The code uses:\n  * sales2.csv  (csv)  - line 2, line 3, overwritten");
+		assert.equal(existsSync(join(overProject, "clean.py")), false, "clean.py must not exist");
+
+		const heredoc = await prompt(over, "overheredoc", ["Block"]);
+		assert.match(heredoc.selects[0]?.title ?? "", /\* sales2\.csv\s+\(csv\)\s+- [^\n]*overwritten/);
+		assert.equal(readFileSync(join(overProject, "sales2.csv"), "utf8"), "region,amount\nsouth,20\n");
+
+		// A new file is not asked about, even in code that saves to it.
+		const fresh = await prompt(over, "overcodenew");
+		assert.equal(fresh.selects.length, 0, JSON.stringify(fresh.selects));
+		assert.equal(existsSync(join(overProject, "fresh.py")), true);
+	});
+
+	await scenario("Allow for this session given for a read does not allow the file to be overwritten", async () => {
+		assert.equal((await prompt(over, "overread", ["Allow for this session"])).selects.length, 1);
+		// Reading it is allowed now; replacing it is not.
+		assert.equal((await prompt(over, "overread")).selects.length, 0);
+		const asked = await prompt(over, "overredirect", ["Allow for this session"]);
+		assert.equal(asked.selects.length, 1, JSON.stringify(asked.selects));
+		// The answer about overwriting covers the other ways of replacing the file.
+		assert.equal((await prompt(over, "overeditdata")).selects.length, 0);
+		// The other way round: an answer about overwriting is not an answer about reading.
+		assert.equal((await prompt(over, "overredirect2", ["Allow for this session"])).selects.length, 1);
+		assert.equal((await prompt(over, "overreadsales2", ["Block"])).selects.length, 1);
+	});
+
+	await scenario("/fileguard overwrite off ends the asking; always block still stops the call", async () => {
+		const off = await prompt(over, "/fileguard overwrite off");
+		assert.equal(off.notifies.at(-1)?.message, "FileGuard no longer asks before a protected file that is there is overwritten.");
+		assert.equal(settings(join(overAgent, "fileguard.json")).overwrites, false);
+		assert.equal((await prompt(over, "overwritedata")).selects.length, 0);
+		assert.equal((await prompt(over, "overredirect")).selects.length, 0);
+		// Reading in code is still asked about.
+		assert.equal((await prompt(over, "overcode", ["Block"])).selects[0]?.title, "Pi wants to write clean.py. The code reads:\n  * sales2.csv  (csv)  - line 2");
+
+		const on = await prompt(over, "/fileguard overwrite on");
+		assert.equal(on.notifies.at(-1)?.message, "FileGuard now asks before a protected file that is there is overwritten.");
+		// What was allowed earlier in the session stays allowed, until the approvals are forgotten.
+		assert.equal((await prompt(over, "overwritedata")).selects.length, 0);
+		await prompt(over, "/fileguard forget");
+		assert.equal((await prompt(over, "overwritedata", ["Block"])).selects.length, 1);
+	});
+
+	await scenario("a file set to always block is not replaced, without a prompt", async () => {
+		await prompt(over, "/fileguard deny parquet");
+		const denied = await prompt(over, "overdeny");
+		assert.equal(denied.selects.length, 0);
+		assert.equal(denied.tools[0].isError, true);
+		assert.equal(denied.notifies.at(-1)?.message, "FileGuard blocked this write call: it would change big.parquet.");
+		assert.match(textOf(denied.tools[0].result), /big\.parquet must never be read or changed/);
+		assert.equal(readFileSync(join(overProject, "big.parquet"), "utf8"), "dummy parquet content\n");
+	});
+} catch (error) {
+	await scenario("the overwrite scenarios ran to the end", async () => {
+		throw error;
+	});
+} finally {
+	await over?.stop();
+	if (results.some((result) => !result.ok) || VERBOSE) console.log("------ Pi stderr (tail) ------\n" + stderrTail(over));
 }
 
 // ---------------------------------------------------------------------------
