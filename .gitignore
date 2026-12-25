@@ -1,0 +1,12 @@
+# Dependencies, when a tool is installed next to the package
+node_modules/
+
+# What `npm pack` and `npm publish` leave in the folder
+*.tgz
+
+# Logs
+npm-debug.log*
+
+# Files of the file system the project is worked on
+.DS_Store
+Thumbs.db

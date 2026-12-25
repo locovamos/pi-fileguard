@@ -1,0 +1,64 @@
+{
+  "name": "pi-fileguard",
+  "version": "1.1.0",
+  "description": "Ask before Pi reads your files: protect .env, csv, xlsx, a folder or any file by name, in the code Pi writes, the commands it runs and its tools; block what must never be read",
+  "type": "module",
+  "license": "MIT",
+  "author": "locovamos",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/locovamos/pi-fileguard.git"
+  },
+  "homepage": "https://github.com/locovamos/pi-fileguard#readme",
+  "bugs": "https://github.com/locovamos/pi-fileguard/issues",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "pi-coding-agent",
+    "pi-agent",
+    "fileguard",
+    "file-guard",
+    "guardrail",
+    "guardrails",
+    "file-access-control",
+    "file-permissions",
+    "protect-files",
+    "sensitive-files",
+    "secrets",
+    "dotenv",
+    "env",
+    "csv",
+    "xlsx",
+    "docx",
+    "ask-before-read",
+    "human-in-the-loop",
+    "approval",
+    "permission",
+    "privacy",
+    "security",
+    "agent-safety",
+    "data-protection",
+    "read-guard"
+  ],
+  "files": [
+    "index.ts",
+    "src",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "test:e2e": "node e2e/run.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://raw.githubusercontent.com/locovamos/pi-fileguard/refs/heads/main/docs/cover.png",
+    "video": "https://raw.githubusercontent.com/locovamos/pi-fileguard/refs/heads/main/docs/demo.mp4"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}

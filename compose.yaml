@@ -1,0 +1,24 @@
+# Pi with File Guard, in a container. The image is built on first use (see the Dockerfile).
+#
+#   docker compose run --rm pi
+#
+# Pi works in the folder named by PI_WORKSPACE (by default: this folder), and it can change the
+# files there. Settings and credentials made inside the container are kept in the named volume
+# between runs.
+services:
+  pi:
+    build: .
+    image: pi-file-guard
+    stdin_open: true
+    tty: true
+    environment:
+      # The key of the model provider you use, when it is set on this computer; replace the name
+      # with that of your provider. The other way is /login inside Pi, which the volume keeps.
+      - ANTHROPIC_API_KEY
+    volumes:
+      - ${PI_WORKSPACE:-.}:/workspace
+      - pi-agent:/root/.pi/agent
+
+volumes:
+  pi-agent:
+    name: pi-file-guard-agent
